@@ -108,7 +108,8 @@ void SDL_callback(void* userdata, uint8_t* stream, int len) {
             memset(stream, 0, len);
         } else if (writed < samples_need) {
             // 不足的区域用空白数据填充
-            memset(stream + (size_t)writed * handle->target_format_pbytes, 0, (((size_t)samples_need - writed) * handle->target_format_pbytes));
+            size_t frame_bytes = (size_t)handle->target_format_pbytes * handle->sdl_spec.channels;
+            memset(stream + (size_t)writed * frame_bytes, 0, ((size_t)samples_need - writed) * frame_bytes);
         }
     } else if (handle->is_easy_filters) {
         AVFrame* in = av_frame_alloc(), * out = av_frame_alloc();
@@ -135,7 +136,7 @@ void SDL_callback(void* userdata, uint8_t* stream, int len) {
             AVRational base = { 1, handle->sdl_spec.freq };
             handle->pts += av_rescale_q_rnd(writed, base, AV_TIME_BASE_Q, AV_ROUND_NEAR_INF | AV_ROUND_PASS_MINMAX);
         }
-        if (writed < 0) {
+        if (writed <= 0) {
             memset(stream, 0, len);
             goto end;
         }
@@ -154,8 +155,11 @@ void SDL_callback(void* userdata, uint8_t* stream, int len) {
             memcpy(stream, out->data[0], len);
         } else {
             size_t le = (size_t)out->nb_samples * handle->target_format_pbytes * handle->sdl_spec.channels;
+            if (le > (size_t)len) le = (size_t)len;
             memcpy(stream, out->data[0], le);
-            memset(stream, 0, len - le);
+            if (le < (size_t)len) {
+                memset(stream + le, 0, (size_t)len - le);
+            }
         }
 end:
         if (in) av_frame_free(&in);
@@ -176,7 +180,8 @@ end:
             memset(stream, 0, len);
         } else if (writed < samples_need) {
             // 不足的区域用空白数据填充
-            memset(stream + (size_t)writed * handle->target_format_pbytes, 0, (((size_t)samples_need - writed) * handle->target_format_pbytes));
+            size_t frame_bytes = (size_t)handle->target_format_pbytes * handle->sdl_spec.channels;
+            memset(stream + (size_t)writed * frame_bytes, 0, ((size_t)samples_need - writed) * frame_bytes);
         }
     } else {
         memset(stream, 0, len);
