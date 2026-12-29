@@ -1,6 +1,7 @@
 export PREFIX=`pwd`/clib
+FFMPEG_TAG="${FFMPEG_TAG:-n7.1.1}"
 mkdir -p cbuild && cd cbuild || exit 1
-git clone --depth 1 'https://git.ffmpeg.org/ffmpeg.git' && cd ffmpeg || exit 1
+git clone --depth 1 --branch "$FFMPEG_TAG" 'https://github.com/FFmpeg/FFmpeg.git' ffmpeg && cd ffmpeg || exit 1
 ./configure \
     --enable-gpl \
     --enable-shared \

@@ -1,2 +1,8 @@
 build/
+cbuild/
+clib/
+dist/
+lib/
+__pycache__/
+*.pyc
 .vscode/
