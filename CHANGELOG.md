@@ -2,7 +2,7 @@
 
 本文档记录 `rimesekai/ffmpeg_core` 维护分支相对于上游 `lifegpc/ffmpeg_core` 的核心修复与变更。
 
-## [Unreleased] - `master` (`v1.1.1.0`)
+## [v1.1.1.0-wasapi-fix] - 2026-12-30 (`master`)
 
 ### Added
 - **WASAPI 独占 24-bit Packed DAC 回退协商**（`src/wasapi.cpp`、`src/wasapi.h`）：在 `32-bit` 与 `24-in-32` 之后、回落 `16-bit` 之前增加 `{24, 24}` 24-bit packed PCM 协商，使用设备打开时预分配的 `pack_buf` 实现零回调分配打包输出。

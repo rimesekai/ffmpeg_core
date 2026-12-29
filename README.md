@@ -39,9 +39,10 @@
 
 ## MusicPlayer2 用户快速安装指南
 
-1. 前往本仓库 [Releases](https://github.com/rimesekai/ffmpeg_core/releases) 页面下载对应架构（Windows x64）的发布包：
-   - **单文件替换包（`*.dll.zip`）**：仅包含 `ffmpeg_core.dll`。适合目录中已安装匹配版本 FFmpeg / SDL2 依赖 DLL 的用户——先完全关闭 MusicPlayer2，解压覆盖 `MusicPlayer2.exe` 同级目录下的 `ffmpeg_core.dll` 即可。
-   - **完整开箱包（`*.full.7z`）**：包含 `ffmpeg_core.dll` 及全套配套依赖 DLL（FFmpeg / SDL2 等）。适合首次启用 FFmpeg 内核或跨 FFmpeg 大版本升级的用户——关闭 MusicPlayer2 后，将压缩包内全部 DLL 解压至 `MusicPlayer2.exe` 同级目录。
+1. 前往本仓库 [Releases](https://github.com/rimesekai/ffmpeg_core/releases) 页面下载最新正式版（推荐 [`v1.1.1.0-wasapi-fix`](https://github.com/rimesekai/ffmpeg_core/releases/tag/v1.1.1.0-wasapi-fix)）对应架构（Windows x64）的发布包：
+   - **单文件替换包（`*.dll.zip`）**：仅包含基于 FFmpeg 5.0.1 编译的 `ffmpeg_core.dll`。适合目录中已安装原版 `v1.0.0.1`（FFmpeg 5.0）依赖 DLL 的用户——先完全关闭 MusicPlayer2，解压覆盖 `MusicPlayer2.exe` 同级目录下的 `ffmpeg_core.dll` 即可。
+   - **FFmpeg 5.0 轻量完整包（`*.full.7z`）**：包含 `ffmpeg_core.dll` 及 11 个原版 FFmpeg 5.0 / SDL2 轻量运行库（共 12 个 DLL）。适合首次启用 FFmpeg 内核的绝大多数用户——关闭 MusicPlayer2 后，将压缩包内全部 DLL 解压至 `MusicPlayer2.exe` 同级目录。
+   - **FFmpeg 7.1.1 现代解码器全量包（`*.ff7.full.7z`）**：包含基于 FFmpeg 7.1.1 编译的 `ffmpeg_core.dll` 及全套 FFmpeg 7.1.1 / SDL2 2.28.5 运行库（共 10 个 DLL）。如之前装过旧版 FFmpeg 5.0 依赖，请先清理旧的 `av*-59.dll`、`avutil-57.dll`、`avfilter-8.dll`、`swresample-4.dll` 等文件后再解压覆盖。
 2. 重新启动 MusicPlayer2，进入 **「选项设置 → 播放设置」**：
    - 将播放内核切换为 **`FFMPEG`**；
    - 按需勾选 **`启用 WASAPI`** 及 **`启用独占模式`**。
@@ -58,7 +59,7 @@
 
 | 分支 | 定位与说明 |
 | :--- | :--- |
-| `master` | **当前积极维护主线**（版本 `1.1.1.0`），包含全部 WASAPI 独占重构、核心播放与音频管线修复、以及现代化 CI。 |
+| `master` | **当前积极维护主线**（版本 `1.1.1.0`，对应 [`v1.1.1.0-wasapi-fix`](https://github.com/rimesekai/ffmpeg_core/releases/tag/v1.1.1.0-wasapi-fix) Release），包含全部 WASAPI 独占重构、核心播放与音频管线修复、以及现代化 CI。 |
 | `patch/v1.0.0.1-wasapi-fix` | 基于上游 `v1.0.0.1` 的精简兼容补丁分支，对应 [`v1.0.0.1-wasapi-fix`](https://github.com/rimesekai/ffmpeg_core/releases/tag/v1.0.0.1-wasapi-fix) Release，面向只需原版 `v1.0.0.1` 单文件热替换的用户。 |
 | `fix/wasapi-exclusive` | 面向原上游 PR [`lifegpc/ffmpeg_core#4`](https://github.com/lifegpc/ffmpeg_core/pull/4) 保留的干净修复分支。 |
 
