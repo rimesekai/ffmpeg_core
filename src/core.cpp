@@ -39,56 +39,43 @@ void tfree(T* data) {
 
 void free_music_handle(MusicHandle* handle) {
     if (!handle) return;
-    if (handle->device_id) SDL_CloseAudioDevice(handle->device_id);
-#if HAVE_WASAPI
-    if (handle->wasapi) close_WASAPI_device(handle);
-#endif
+    handle->stoping = 1;
+    if (handle->device_id) {
+        SDL_CloseAudioDevice(handle->device_id);
+        handle->device_id = 0;
+    }
     if (handle->thread) {
 #if _WIN32
-        DWORD status;
-        while (GetExitCodeThread(handle->thread, &status)) {
-            if (status == STILL_ACTIVE) {
-                status = 0;
-                handle->stoping = 1;
-                Sleep(10);
-            } else {
-                break;
-            }
-        }
+        WaitForSingleObject(handle->thread, INFINITE);
+        CloseHandle(handle->thread);
+        handle->thread = nullptr;
 #elif HAVE_PTHREAD_TRYJOIN_NP
         int status = pthread_tryjoin_np(handle->thread, nullptr);
         if (status == EBUSY) {
-            handle->stoping = 1;
             pthread_join(handle->thread, nullptr);
         }
 #else
-    handle->stoping = 1;
-    pthread_join(handle->thread, nullptr);
+        pthread_join(handle->thread, nullptr);
 #endif
     }
     if (handle->filter_thread) {
 #if _WIN32
-        DWORD status;
-        while (GetExitCodeThread(handle->filter_thread, &status)) {
-            if (status == STILL_ACTIVE) {
-                status = 0;
-                handle->stoping = 1;
-                Sleep(10);
-            } else {
-                break;
-            }
-        }
+        WaitForSingleObject(handle->filter_thread, INFINITE);
+        CloseHandle(handle->filter_thread);
+        handle->filter_thread = nullptr;
 #elif HAVE_PTHREAD_TRYJOIN_NP
         int status = pthread_tryjoin_np(handle->filter_thread, nullptr);
         if (status == EBUSY) {
-            handle->stoping = 1;
             pthread_join(handle->filter_thread, nullptr);
         }
 #else
-    handle->stoping = 1;
-    pthread_join(handle->filter_thread, nullptr);
+        pthread_join(handle->filter_thread, nullptr);
 #endif
     }
+#if HAVE_WASAPI
+    // 在 event_loop/filter_loop 退出后再关闭 WASAPI，避免与 reinit_wasapi_output 产生 UAF 竞态
+    if (handle->wasapi) close_WASAPI_device(handle);
+#endif
     if (handle->graph) {
         avfilter_graph_free(&handle->graph);
     }
@@ -119,14 +106,23 @@ void free_music_handle(MusicHandle* handle) {
     if (handle->url) free(handle->url);
     if (handle->parsed_url) free_url_parse_result(handle->parsed_url);
 #if _WIN32
-    if (handle->mutex) CloseHandle(handle->mutex);
-    if (handle->mutex2) CloseHandle(handle->mutex2);
+    if (handle->mutex) {
+        CloseHandle(handle->mutex);
+        handle->mutex = nullptr;
+    }
+    if (handle->mutex2) {
+        CloseHandle(handle->mutex2);
+        handle->mutex2 = nullptr;
+    }
 #else
     pthread_mutex_destroy(&handle->mutex);
     pthread_mutex_destroy(&handle->mutex2);
 #endif
 #if HAVE_WASAPI
-    if (handle->mutex3) CloseHandle(handle->mutex3);
+    if (handle->mutex3) {
+        CloseHandle(handle->mutex3);
+        handle->mutex3 = nullptr;
+    }
 #endif
     free(handle);
 }
@@ -483,8 +479,20 @@ int64_t ffmpeg_core_get_cur_position(MusicHandle* handle) {
 
 int ffmpeg_core_song_is_over(MusicHandle* handle) {
     if (!handle || !handle->buffer) return 0;
-    if (handle->is_eof && av_audio_fifo_size(handle->buffer) == 0) return 1;
-    else return 0;
+#if HAVE_WASAPI
+    if (handle->need_reinit_wasapi) return 0;
+#endif
+    if (!handle->is_eof) return 0;
+    if (av_audio_fifo_size(handle->buffer) != 0) return 0;
+    if (handle->graph && !handle->is_easy_filters && handle->filters_buffer) {
+        if (av_audio_fifo_size(handle->filters_buffer) != 0) return 0;
+    }
+#if HAVE_WASAPI
+    if (handle->is_use_wasapi && handle->wasapi) {
+        if (!is_wasapi_drained(handle)) return 0;
+    }
+#endif
+    return 1;
 }
 
 int64_t ffmpeg_core_get_song_length(MusicHandle* handle) {
@@ -567,12 +575,20 @@ int ffmpeg_core_is_playing(MusicHandle* handle) {
 
 int ffmpeg_core_get_bits(MusicHandle* handle) {
     if (!handle || !handle->decoder) return -1;
-    return handle->decoder->bits_per_raw_sample;
+    if (handle->decoder->bits_per_raw_sample > 0) {
+        return handle->decoder->bits_per_raw_sample;
+    }
+    int bytes = av_get_bytes_per_sample(handle->decoder->sample_fmt);
+    return bytes > 0 ? bytes * 8 : 0;
 }
 
 int ffmpeg_core_info_get_bits(MusicInfoHandle* handle) {
-    if (!handle || !handle->is) return -1;
-    return handle->is->codecpar->bits_per_raw_sample;
+    if (!handle || !handle->is || !handle->is->codecpar) return -1;
+    if (handle->is->codecpar->bits_per_raw_sample > 0) {
+        return handle->is->codecpar->bits_per_raw_sample;
+    }
+    int bytes = av_get_bytes_per_sample((enum AVSampleFormat)handle->is->codecpar->format);
+    return bytes > 0 ? bytes * 8 : 0;
 }
 
 int64_t ffmpeg_core_get_bitrate(MusicHandle* handle) {
@@ -716,7 +732,13 @@ FfmpegCoreSettings* ffmpeg_core_init_settings() {
 int ffmpeg_core_settings_set_volume(FfmpegCoreSettings* s, int volume) {
     if (!s) return 0;
     if (volume >= 0 && volume <= 100) {
+#if _WIN32
+        InterlockedExchange((volatile LONG*)&s->volume, (LONG)volume);
+#elif defined(__GNUC__) || defined(__clang__)
+        __atomic_store_n(&s->volume, volume, __ATOMIC_RELAXED);
+#else
         s->volume = volume;
+#endif
         return 1;
     }
     return 0;
@@ -726,6 +748,9 @@ int ffmpeg_core_set_volume(MusicHandle* handle, int volume) {
     if (!handle || !handle->s) return FFMPEG_CORE_ERR_NULLPTR;
     int r = ffmpeg_core_settings_set_volume(handle->s, volume);
     if (!r) return FFMPEG_CORE_ERR_FAILED_SET_VOLUME;
+    if (!handle->graph && !need_filters(handle->s)) {
+        return FFMPEG_CORE_ERR_OK;
+    }
     return send_reinit_filters(handle);
 }
 
@@ -970,8 +995,10 @@ int ffmpeg_core_settings_set_wasapi_min_buffer_time(FfmpegCoreSettings* s, int t
     if (!s) return 0;
     if (time < 20 || time > 30000) return 0;
     s->wasapi_min_buffer_time = time;
-#endif
+    return 1;
+#else
     return 0;
+#endif
 }
 
 int ffmpeg_core_settings_set_reverb(FfmpegCoreSettings* s, int type, float mix, float time) {

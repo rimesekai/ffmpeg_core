@@ -13,9 +13,7 @@ int need_filters(FfmpegCoreSettings* s) {
     if (!avfilter_get_by_name("abuffersink") || !avfilter_get_by_name("abuffer")) {
         return 0;
     }
-    if (s->volume != 100 && avfilter_get_by_name("volume")) {
-        return 1;
-    }
+    // 纯音量调节由 SDL_callback 零分配原地处理，仅在需要变速/均衡器/混响时构建 libavfilter 链
     if (get_speed(s->speed) != 1000 && avfilter_get_by_name("atempo")) {
         return 1;
     }
@@ -88,6 +86,7 @@ int init_filters(MusicHandle* handle) {
         return re;
     }
     handle->is_easy_filters = is_easy_filters;
+    handle->filters_flushed = 0;
     if (!handle->is_easy_filters) {
         handle->is_wait_filters = 1;
     }
@@ -122,8 +121,9 @@ int reinit_filters(MusicHandle* handle) {
         handle->filter_inp = NULL;
         handle->filter_out = NULL;
         c_linked_list_clear(&handle->filters, NULL);
-        av_audio_fifo_reset(handle->filters_buffer);
+        if (handle->filters_buffer) av_audio_fifo_reset(handle->filters_buffer);
         handle->filters_buffer_offset = 0;
+        handle->filters_flushed = 0;
         ReleaseMutex(handle->mutex);
         ReleaseMutex(handle->mutex2);
         return FFMPEG_CORE_ERR_OK;
@@ -197,8 +197,9 @@ int reinit_filters(MusicHandle* handle) {
             handle->filter_inp = NULL;
             handle->filter_out = NULL;
             c_linked_list_clear(&handle->filters, NULL);
-            av_audio_fifo_reset(handle->filters_buffer);
+            if (handle->filters_buffer) av_audio_fifo_reset(handle->filters_buffer);
             handle->filters_buffer_offset = 0;
+            handle->filters_flushed = 0;
             ReleaseMutex(handle->mutex);
             ReleaseMutex(handle->mutex2);
         }
@@ -238,7 +239,7 @@ int reinit_filters(MusicHandle* handle) {
         handle->graph = NULL;
         handle->filter_inp = NULL;
         handle->filter_out = NULL;
-        av_audio_fifo_reset(handle->filters_buffer);
+        if (handle->filters_buffer) av_audio_fifo_reset(handle->filters_buffer);
         handle->filters_buffer_offset = 0;
         c_linked_list_clear(&handle->filters, NULL);
     }
@@ -247,6 +248,7 @@ int reinit_filters(MusicHandle* handle) {
     handle->filter_out = outc;
     handle->filters = list;
     handle->is_easy_filters = is_easy_filters;
+    handle->filters_flushed = 0;
     if (!handle->is_easy_filters) {
         handle->is_wait_filters = 1;
     }
@@ -358,26 +360,55 @@ int add_data_to_filters_buffer(MusicHandle* handle) {
         return FFMPEG_CORE_ERR_WAIT_MUTEX_FAILED;
     }
     have_mutex = 1;
-    if (!handle->graph || handle->is_easy_filters) {
+    if (!handle->graph || handle->is_easy_filters || !handle->buffer || !handle->filters_buffer) {
         ReleaseMutex(handle->mutex);
         ReleaseMutex(handle->mutex2);
         return FFMPEG_CORE_ERR_OK;
+    }
+    if (handle->filters_flushed >= 2) {
+        // 滤镜图已返回 AVERROR_EOF；当 filters_buffer 排空后清理 buffer 中因变速取整残留的少量样本
+        if (handle->is_eof && !handle->need_reinit_filters
+            && av_audio_fifo_size(handle->filters_buffer) == 0
+            && av_audio_fifo_size(handle->buffer) > 0) {
+            av_audio_fifo_reset(handle->buffer);
+            handle->filters_buffer_offset = 0;
+        }
+        r = FFMPEG_CORE_ERR_OK;
+        goto end;
     }
     buffer_size = av_audio_fifo_size(handle->filters_buffer);
     if (buffer_size > handle->sdl_spec.freq) {
         r = FFMPEG_CORE_ERR_OK;
         goto end;
     }
+    if (handle->filters_flushed == 1) {
+        // 已发送过 NULL 帧，继续从输出口排空剩余帧而不重复发送 NULL
+        ReleaseMutex(handle->mutex);
+        have_mutex = 0;
+        out = av_frame_alloc();
+        if (!out) {
+            r = FFMPEG_CORE_ERR_OOM;
+            goto end;
+        }
+        goto outp;
+    }
     base.num = get_speed(handle->s->speed);
+    if (handle->filters_buffer_offset < 0) {
+        handle->filters_buffer_offset = 0;
+    }
     input_samples_offset = handle->filters_buffer_offset;
     samples_need_in = av_rescale_q_rnd(samples_need, base, target, AV_ROUND_UP | AV_ROUND_PASS_MINMAX);
     if (av_audio_fifo_size(handle->buffer) <= input_samples_offset) {
-        ReleaseMutex(handle->mutex);
-        have_mutex = 0;
         if (handle->is_eof) {
-            if ((r = av_buffersrc_add_frame(handle->filter_inp, NULL)) < 0) {
+            handle->filters_flushed = 1;
+            handle->is_wait_filters = 0;
+            ReleaseMutex(handle->mutex);
+            have_mutex = 0;
+            r = av_buffersrc_add_frame(handle->filter_inp, NULL);
+            if (r < 0 && r != AVERROR_EOF) {
                 goto end;
             }
+            r = FFMPEG_CORE_ERR_OK;
             out = av_frame_alloc();
             if (!out) {
                 r = FFMPEG_CORE_ERR_OOM;
@@ -385,6 +416,8 @@ int add_data_to_filters_buffer(MusicHandle* handle) {
             }
             goto outp;
         }
+        ReleaseMutex(handle->mutex);
+        have_mutex = 0;
         r = FFMPEG_CORE_ERR_OK;
         goto end;
     }
@@ -423,7 +456,12 @@ int add_data_to_filters_buffer(MusicHandle* handle) {
     }
 outp:
     if ((r = av_buffersink_get_frame(handle->filter_out, out)) < 0) {
-        if (r == AVERROR(EAGAIN)) r = FFMPEG_CORE_ERR_OK;
+        if (r == AVERROR(EAGAIN)) {
+            r = FFMPEG_CORE_ERR_OK;
+        } else if (r == AVERROR_EOF) {
+            handle->filters_flushed = 2;
+            r = FFMPEG_CORE_ERR_OK;
+        }
         goto end;
     }
 #if _WIN32
@@ -436,6 +474,10 @@ outp:
         goto end;
     }
     have_mutex = 1;
+    if (!handle->filters_buffer) {
+        r = FFMPEG_CORE_ERR_OK;
+        goto end;
+    }
     if ((r = av_audio_fifo_write(handle->filters_buffer, (void*)out->data, out->nb_samples)) < 0) {
         goto end;
     }
@@ -450,8 +492,12 @@ end:
 
 void reset_filters_buffer(MusicHandle* handle) {
     if (!handle) return;
-    av_audio_fifo_reset(handle->filters_buffer);
+    if (handle->filters_buffer) av_audio_fifo_reset(handle->filters_buffer);
     handle->filters_buffer_offset = 0;
+    if (handle->filters_flushed) {
+        // 已触发过 EOF flush 的 AVFilterGraph 无法再次喂入新帧，需重建滤镜图
+        handle->need_reinit_filters = 1;
+    }
     if (!handle->is_easy_filters) {
         handle->is_wait_filters = 1;
     }

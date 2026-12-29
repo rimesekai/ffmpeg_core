@@ -25,7 +25,10 @@ int64_t cal_true_buffer_time(PositionDataList* list, int64_t buffered) {
 
 int add_data_to_position_data(MusicHandle* handle, int size, char have_data) {
     if (!handle) return FFMPEG_CORE_ERR_NULLPTR;
-    if (!handle->is_use_wasapi || size == 0) return FFMPEG_CORE_ERR_OK;
+    if (!handle->is_use_wasapi || !handle->wasapi || size <= 0 ||
+        handle->target_format_pbytes <= 0 || handle->sdl_spec.channels <= 0 || handle->sdl_spec.freq <= 0) {
+        return FFMPEG_CORE_ERR_OK;
+    }
     AVRational base = { 1, handle->sdl_spec.freq };
     int64_t len = av_rescale_q_rnd(size / handle->target_format_pbytes / handle->sdl_spec.channels, base, AV_TIME_BASE_Q, AV_ROUND_NEAR_INF | AV_ROUND_PASS_MINMAX);
     if (!position_data_list_append(&handle->position_data, len, have_data)) {

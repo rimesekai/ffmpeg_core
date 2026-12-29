@@ -58,6 +58,7 @@ int seek_to_pos(MusicHandle* handle) {
         av_audio_fifo_reset(handle->buffer);
         handle->set_new_pts = 1;
         handle->is_eof = 0;
+        handle->decoder_flushed = 0;
     }
     reset_filters_buffer(handle);
     ReleaseMutex(handle->mutex);
@@ -112,6 +113,7 @@ int reopen_file(MusicHandle* handle) {
     if ((re = open_decoder(handle))) {
         return re;
     }
+    handle->decoder_flushed = 0;
     av_log(NULL, AV_LOG_VERBOSE, "The target pts: %s\n", av_ts2timestr(handle->last_pkt_pts, &AV_TIME_BASE_Q));
     if ((re = av_seek_frame(handle->fmt, -1, handle->last_pkt_pts, AVSEEK_FLAG_ANY)) < 0) {
         return re;
@@ -128,6 +130,7 @@ int reopen_file(MusicHandle* handle) {
         }
         tmppts = av_rescale_q_rnd(pkt.pts, handle->is->time_base, AV_TIME_BASE_Q, AV_ROUND_NEAR_INF | AV_ROUND_PASS_MINMAX);
         if (tmppts < handle->last_pkt_pts) {
+            av_packet_unref(&pkt);
             continue;
         }
         break;
@@ -196,7 +199,7 @@ void* event_loop(void* handle) {
         }
         if (h->is_reopen) {
             /// 禁用了重试或重试次数达上限
-            if (!h->s->max_retry_count || (h->s->max_retry_count > 0 && h->retry_count < h->s->max_retry_count)) {
+            if (!h->s->max_retry_count || (h->s->max_retry_count > 0 && h->retry_count >= h->s->max_retry_count)) {
                 goto end;
             }
             h->retry_count += 1;
@@ -249,8 +252,14 @@ void* event_loop(void* handle) {
                 doing = 1;
             }
         } else {
-            // 播放完毕，自动停止播放
-            if (av_audio_fifo_size(h->buffer) == 0) {
+            // 播放完毕，等待全部软件/滤镜及 WASAPI 硬件缓冲排空后自动停止播放
+            if (h->is_playing
+                && av_audio_fifo_size(h->buffer) == 0
+                && (!(h->graph && !h->is_easy_filters) || !h->filters_buffer || av_audio_fifo_size(h->filters_buffer) == 0)
+#if HAVE_WASAPI
+                && (!(h->is_use_wasapi && h->wasapi) || is_wasapi_drained(h))
+#endif
+            ) {
 #if HAVE_WASAPI
                 if (h->is_use_wasapi) {
                     play_WASAPI_device(h, 0);
@@ -293,6 +302,14 @@ void* filter_loop(void* handle) {
         }
 #endif
         if (h->graph && !h->is_easy_filters) {
+            if (h->filters_flushed >= 2) {
+                if (h->need_reinit_filters || !h->buffer || av_audio_fifo_size(h->buffer) == 0
+                    || (h->filters_buffer && av_audio_fifo_size(h->filters_buffer) > 0)) {
+                    goto end;
+                }
+            } else if (h->filters_buffer && av_audio_fifo_size(h->filters_buffer) > h->sdl_spec.freq) {
+                goto end;
+            }
             int re = add_data_to_filters_buffer(h);
             if (re) {
                 h->have_err = 1;

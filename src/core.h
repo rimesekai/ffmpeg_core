@@ -182,10 +182,14 @@ HANDLE mutex3;
 /// 最近一次尝试重新初始化WASAPI时间
 FILETIME wasapi_last_tried;
 #endif
+/// 让事件处理线程退出标志位（独立字节，避免与其他位域并发写入撕裂）
+volatile unsigned char stoping;
+/// 解码器是否已发送 NULL 包触发 EOF flush
+unsigned char decoder_flushed;
+/// 滤镜图 EOF flush 状态（0=正常，1=已发送 NULL flush，2=已收到 AVERROR_EOF）
+unsigned char filters_flushed;
 /// SDL是否被初始化
 unsigned char sdl_initialized : 1;
-/// 让事件处理线程退出标志位
-unsigned char stoping : 1;
 /// 是否已读到文件尾部/读取位置达到要播放的部分的结束时间
 unsigned char is_eof : 1;
 /// 是否有错误

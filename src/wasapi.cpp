@@ -12,6 +12,7 @@
 #include "err.h"
 #include "linked_list.h"
 #include "output.h"
+#include "position_data.h"
 #include "wchar_util.h"
 #include "ch_layout.h"
 #include "mixing.h"
@@ -19,7 +20,7 @@
 #define GET_WIN_ERROR(errmsg, hr) std::string errmsg; \
 if (!err::get_winerror(errmsg, hr)) errmsg = "(null)"; \
 else { \
-    while (errmsg.back() == '\n' || errmsg.back() == '\r') { \
+    while (!errmsg.empty() && (errmsg.back() == '\n' || errmsg.back() == '\r')) { \
         errmsg.erase(errmsg.end() - 1); \
     } \
 }
@@ -62,7 +63,7 @@ static bool Com_init = false;
 
 void free_WASAPIHandle(WASAPIHandle* handle) {
     if (!handle) return;
-    handle->stoping = 1;
+    InterlockedExchange(&handle->stoping, 1);
     if (handle->eve) {
         SetEvent(handle->eve);
     }
@@ -76,6 +77,11 @@ void free_WASAPIHandle(WASAPIHandle* handle) {
     }
     comfree(handle->render);
     comfree(handle->client);
+    if (handle->pack_buf) {
+        free(handle->pack_buf);
+        handle->pack_buf = nullptr;
+        handle->pack_buf_size = 0;
+    }
     if (handle->device_name) free(handle->device_name);
     if (handle->eve) {
         CloseHandle(handle->eve);
@@ -278,9 +284,9 @@ int get_Device(const wchar_t* name, IMMDevice** result) {
 
 int open_WASAPI_device(MusicHandle* handle, const wchar_t* name, bool allow_change_device) {
     if (!handle) return FFMPEG_CORE_ERR_NULLPTR;
-    handle->wasapi = (WASAPIHandle*)malloc(sizeof(WASAPIHandle));
-    if (!handle->wasapi) return FFMPEG_CORE_ERR_OOM;
-    zeromem(handle->wasapi);
+    WASAPIHandle* w = (WASAPIHandle*)malloc(sizeof(WASAPIHandle));
+    if (!w) return FFMPEG_CORE_ERR_OOM;
+    zeromem(w);
     IMMDevice* ori = nullptr, * device = nullptr;
     int re = FFMPEG_CORE_ERR_OK;
     HRESULT hr;
@@ -305,7 +311,7 @@ int open_WASAPI_device(MusicHandle* handle, const wchar_t* name, bool allow_chan
         }
     }
     if (name) {
-        if (!cpp2c::string2char(name, handle->wasapi->device_name)) {
+        if (!cpp2c::string2char(name, w->device_name)) {
             re = FFMPEG_CORE_ERR_OOM;
             goto end;
         }
@@ -313,7 +319,7 @@ int open_WASAPI_device(MusicHandle* handle, const wchar_t* name, bool allow_chan
     if ((re = copy_IMMDevice(ori, &device))) {
         goto end;
     }
-    if (!SUCCEEDED(hr = device->Activate(IID_IAudioClient, CLSCTX_ALL, nullptr, (void**)&handle->wasapi->client))) {
+    if (!SUCCEEDED(hr = device->Activate(IID_IAudioClient, CLSCTX_ALL, nullptr, (void**)&w->client))) {
         GET_WIN_ERROR(errmsg, hr);
         av_log(NULL, AV_LOG_FATAL, "Failed to active device: %s (%lu).\n", errmsg.c_str(), hr);
         re = FFMPEG_CORE_ERR_WASAPI_FAILED_OPEN_DEVICE;
@@ -323,9 +329,9 @@ int open_WASAPI_device(MusicHandle* handle, const wchar_t* name, bool allow_chan
         goto end;
     }
     if (handle->is_exclusive) {
-        // 独占模式下优先在原生采样率和声道数下协商高位深 PCM（包含 24-in-32 容器）
+        // 独占模式下优先在原生采样率和声道数下协商高位深 PCM（包含 24-in-32 容器与 24-bit packed）
         auto try_exact_format = [&](const WAVEFORMATEXTENSIBLE& cand) -> int {
-            HRESULT chk = handle->wasapi->client->IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, (const WAVEFORMATEX*)&cand, nullptr);
+            HRESULT chk = w->client->IsFormatSupported(AUDCLNT_SHAREMODE_EXCLUSIVE, (const WAVEFORMATEX*)&cand, nullptr);
             if (chk == S_OK) {
                 WAVEFORMATEXTENSIBLE* tmp = (WAVEFORMATEXTENSIBLE*)CoTaskMemAlloc(sizeof(WAVEFORMATEXTENSIBLE));
                 if (!tmp) return FFMPEG_CORE_ERR_OOM;
@@ -337,7 +343,13 @@ int open_WASAPI_device(MusicHandle* handle, const wchar_t* name, bool allow_chan
                 return FFMPEG_CORE_ERR_OK;
             }
             GET_WIN_ERROR(errmsg, chk);
-            av_log(NULL, AV_LOG_FATAL, "Failed to check format is supported by device: %s (%lu).\n", errmsg.c_str(), chk);
+            if (chk == AUDCLNT_E_DEVICE_IN_USE) {
+                av_log(NULL, AV_LOG_FATAL, "Failed to check exclusive format: device is in use by another application (0x%08lx: %s).\n", (unsigned long)chk, errmsg.c_str());
+            } else if (chk == AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED) {
+                av_log(NULL, AV_LOG_FATAL, "Failed to check exclusive format: exclusive mode is disabled in Windows sound settings (0x%08lx: %s).\n", (unsigned long)chk, errmsg.c_str());
+            } else {
+                av_log(NULL, AV_LOG_FATAL, "Failed to check format is supported by device: %s (0x%08lx).\n", errmsg.c_str(), (unsigned long)chk);
+            }
             return FFMPEG_CORE_ERR_WASAPI_FAILED_OPEN_DEVICE;
         };
         auto fill_pcm_cand = [](WAVEFORMATEXTENSIBLE& cand, WORD bits, WORD valid_bits) {
@@ -351,13 +363,24 @@ int open_WASAPI_device(MusicHandle* handle, const wchar_t* name, bool allow_chan
             goto end;
         }
         if (!target_fmt && fmt.SubFormat == KSDATAFORMAT_SUBTYPE_PCM && fmt.Format.wBitsPerSample == 32) {
-            WAVEFORMATEXTENSIBLE cand = fmt;
-            fill_pcm_cand(cand, 32, 24);
-            if ((re = try_exact_format(cand))) goto end;
+            const WORD tries[2][2] = { {32, 24}, {24, 24} };
+            for (int k = 0; k < 2 && !target_fmt; k++) {
+                WAVEFORMATEXTENSIBLE cand = fmt;
+                fill_pcm_cand(cand, tries[k][0], tries[k][1]);
+                if ((re = try_exact_format(cand))) goto end;
+            }
+        }
+        if (!target_fmt && fmt.SubFormat == KSDATAFORMAT_SUBTYPE_PCM && fmt.Format.wBitsPerSample == 16) {
+            const WORD tries[3][2] = { {32, 32}, {32, 24}, {24, 24} };
+            for (int k = 0; k < 3 && !target_fmt; k++) {
+                WAVEFORMATEXTENSIBLE cand = fmt;
+                fill_pcm_cand(cand, tries[k][0], tries[k][1]);
+                if ((re = try_exact_format(cand))) goto end;
+            }
         }
         if (!target_fmt && fmt.SubFormat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) {
-            const WORD tries[3][2] = { {32, 32}, {32, 24}, {16, 16} };
-            for (int k = 0; k < 3 && !target_fmt; k++) {
+            const WORD tries[4][2] = { {32, 32}, {32, 24}, {24, 24}, {16, 16} };
+            for (int k = 0; k < 4 && !target_fmt; k++) {
                 WAVEFORMATEXTENSIBLE cand = fmt;
                 fill_pcm_cand(cand, tries[k][0], tries[k][1]);
                 if ((re = try_exact_format(cand))) goto end;
@@ -365,7 +388,7 @@ int open_WASAPI_device(MusicHandle* handle, const wchar_t* name, bool allow_chan
         }
     }
     for (int i = 0; i < 16 && !target_fmt; i++) {
-        if ((re = check_format_supported(handle->wasapi->client, handle->is_exclusive, &fmt, &target_fmt, i))) {
+        if ((re = check_format_supported(w->client, handle->is_exclusive, &fmt, &target_fmt, i))) {
             goto end;
         }
         if (target_fmt) {
@@ -376,7 +399,7 @@ int open_WASAPI_device(MusicHandle* handle, const wchar_t* name, bool allow_chan
         re = FFMPEG_CORE_ERR_WASAPI_NO_SUITABLE_FORMAT;
         goto end;
     }
-    if (!SUCCEEDED(hr = handle->wasapi->client->GetDevicePeriod(&period, &min_period))) {
+    if (!SUCCEEDED(hr = w->client->GetDevicePeriod(&period, &min_period))) {
         GET_WIN_ERROR(errmsg, hr);
         av_log(NULL, AV_LOG_FATAL, "Failed to get device's period: %s (%lu).\n", errmsg.c_str(), hr);
         re = FFMPEG_CORE_ERR_WASAPI_FAILED_OPEN_DEVICE;
@@ -385,7 +408,7 @@ int open_WASAPI_device(MusicHandle* handle, const wchar_t* name, bool allow_chan
     if (period <= 0) period = 100000;
     if (handle->is_exclusive) {
         auto init_exclusive_with_period = [&](REFERENCE_TIME req_period) -> HRESULT {
-            HRESULT init_hr = handle->wasapi->client->Initialize(
+            HRESULT init_hr = w->client->Initialize(
                 AUDCLNT_SHAREMODE_EXCLUSIVE,
                 AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
                 req_period,
@@ -396,15 +419,15 @@ int open_WASAPI_device(MusicHandle* handle, const wchar_t* name, bool allow_chan
             if (init_hr == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED) {
                 av_log(NULL, AV_LOG_VERBOSE, "AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED\n");
                 uint32_t tmp = 0;
-                if (!SUCCEEDED(init_hr = handle->wasapi->client->GetBufferSize(&tmp))) {
+                if (!SUCCEEDED(init_hr = w->client->GetBufferSize(&tmp))) {
                     return init_hr;
                 }
-                comfree(handle->wasapi->client);
+                comfree(w->client);
                 REFERENCE_TIME tmp2 = (REFERENCE_TIME)((10000.0 * 1000.0 / target_fmt->nSamplesPerSec * tmp) + 0.5);
-                if (!SUCCEEDED(init_hr = device->Activate(IID_IAudioClient, CLSCTX_ALL, nullptr, (void**)&handle->wasapi->client))) {
+                if (!SUCCEEDED(init_hr = device->Activate(IID_IAudioClient, CLSCTX_ALL, nullptr, (void**)&w->client))) {
                     return init_hr;
                 }
-                init_hr = handle->wasapi->client->Initialize(
+                init_hr = w->client->Initialize(
                     AUDCLNT_SHAREMODE_EXCLUSIVE,
                     AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
                     tmp2,
@@ -416,7 +439,7 @@ int open_WASAPI_device(MusicHandle* handle, const wchar_t* name, bool allow_chan
             return init_hr;
         };
         REFERENCE_TIME req_period = period;
-        if (min_period > 0 && handle->s->wasapi_min_buffer_time > 0) {
+        if (min_period > 0 && handle->s && handle->s->wasapi_min_buffer_time > 0) {
             req_period = get_WASAPI_buffer_time(min_period, handle->s->wasapi_min_buffer_time);
         }
         hr = init_exclusive_with_period(req_period);
@@ -424,32 +447,38 @@ int open_WASAPI_device(MusicHandle* handle, const wchar_t* name, bool allow_chan
             return code == AUDCLNT_E_INVALID_DEVICE_PERIOD || code == AUDCLNT_E_BUFFER_SIZE_ERROR || code == E_INVALIDARG;
         };
         if (is_period_retryable(hr) && req_period != period) {
-            comfree(handle->wasapi->client);
-            if (SUCCEEDED(hr = device->Activate(IID_IAudioClient, CLSCTX_ALL, nullptr, (void**)&handle->wasapi->client))) {
+            comfree(w->client);
+            if (SUCCEEDED(hr = device->Activate(IID_IAudioClient, CLSCTX_ALL, nullptr, (void**)&w->client))) {
                 hr = init_exclusive_with_period(period);
             }
         }
         if (is_period_retryable(hr) && min_period > 0 && min_period != period) {
-            comfree(handle->wasapi->client);
-            if (SUCCEEDED(hr = device->Activate(IID_IAudioClient, CLSCTX_ALL, nullptr, (void**)&handle->wasapi->client))) {
+            comfree(w->client);
+            if (SUCCEEDED(hr = device->Activate(IID_IAudioClient, CLSCTX_ALL, nullptr, (void**)&w->client))) {
                 hr = init_exclusive_with_period(min_period);
             }
         }
         if (!SUCCEEDED(hr)) {
             GET_WIN_ERROR(errmsg, hr);
-            av_log(NULL, AV_LOG_FATAL, "Failed to initialize the audio client: %s (%lu).\n", errmsg.c_str(), hr);
+            if (hr == AUDCLNT_E_DEVICE_IN_USE) {
+                av_log(NULL, AV_LOG_FATAL, "Failed to initialize WASAPI exclusive mode: device is in use by another application (0x%08lx: %s).\n", (unsigned long)hr, errmsg.c_str());
+            } else if (hr == AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED) {
+                av_log(NULL, AV_LOG_FATAL, "Failed to initialize WASAPI exclusive mode: exclusive mode is disabled in Windows sound settings (0x%08lx: %s).\n", (unsigned long)hr, errmsg.c_str());
+            } else {
+                av_log(NULL, AV_LOG_FATAL, "Failed to initialize the audio client: %s (0x%08lx).\n", errmsg.c_str(), (unsigned long)hr);
+            }
             re = FFMPEG_CORE_ERR_WASAPI_FAILED_OPEN_DEVICE;
             goto end;
         }
     } else {
-        if (!SUCCEEDED(hr = handle->wasapi->client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, period, 0, target_fmt, nullptr))) {
+        if (!SUCCEEDED(hr = w->client->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK, period, 0, target_fmt, nullptr))) {
             GET_WIN_ERROR(errmsg, hr);
             av_log(NULL, AV_LOG_FATAL, "Failed to initialize the audio client: %s (%lu).\n", errmsg.c_str(), hr);
             re = FFMPEG_CORE_ERR_WASAPI_FAILED_OPEN_DEVICE;
             goto end;
         }
     }
-    if (!SUCCEEDED(hr = handle->wasapi->client->GetBufferSize(&handle->wasapi->frame_count))) {
+    if (!SUCCEEDED(hr = w->client->GetBufferSize(&w->frame_count))) {
         GET_WIN_ERROR(errmsg, hr);
         av_log(NULL, AV_LOG_FATAL, "Failed to get audio client's buffer size: %s (%lu).\n", errmsg.c_str(), hr);
         re = FFMPEG_CORE_ERR_WASAPI_FAILED_OPEN_DEVICE;
@@ -458,9 +487,9 @@ int open_WASAPI_device(MusicHandle* handle, const wchar_t* name, bool allow_chan
     {
         AVRational base = { 1, (int)target_fmt->nSamplesPerSec };
         AVRational target = { 1, AV_TIME_BASE };
-        handle->wasapi->frame_pts = av_rescale_q_rnd(handle->wasapi->frame_count, base, target, AV_ROUND_NEAR_INF | AV_ROUND_PASS_MINMAX);
+        w->frame_pts = av_rescale_q_rnd(w->frame_count, base, target, AV_ROUND_NEAR_INF | AV_ROUND_PASS_MINMAX);
     }
-    if (!SUCCEEDED(hr = handle->wasapi->client->GetService(IID_IAudioRenderClient, (void**)&handle->wasapi->render))) {
+    if (!SUCCEEDED(hr = w->client->GetService(IID_IAudioRenderClient, (void**)&w->render))) {
         GET_WIN_ERROR(errmsg, hr);
         av_log(NULL, AV_LOG_FATAL, "Failed to get renderer from audio client: %s (%lu).\n", errmsg.c_str(), hr);
         re = FFMPEG_CORE_ERR_WASAPI_FAILED_OPEN_DEVICE;
@@ -468,11 +497,14 @@ int open_WASAPI_device(MusicHandle* handle, const wchar_t* name, bool allow_chan
     }
     handle->sdl_spec.freq = target_fmt->nSamplesPerSec;
     handle->sdl_spec.channels = target_fmt->nChannels;
+#if NEW_CHANNEL_LAYOUT
+    av_channel_layout_uninit(&handle->output_channel_layout);
+#endif
     if (target_fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE) {
         WAVEFORMATEXTENSIBLE* tmp = (WAVEFORMATEXTENSIBLE*)target_fmt;
         if (tmp->dwChannelMask && get_channel_layout_channels(tmp->dwChannelMask) == target_fmt->nChannels) {
 #if NEW_CHANNEL_LAYOUT
-            if (re = av_channel_layout_from_mask(&handle->output_channel_layout, tmp->dwChannelMask)) {
+            if ((re = av_channel_layout_from_mask(&handle->output_channel_layout, tmp->dwChannelMask))) {
                 goto end;
             }
 #else
@@ -492,6 +524,9 @@ int open_WASAPI_device(MusicHandle* handle, const wchar_t* name, bool allow_chan
                     RETURN_DATA(AV_SAMPLE_FMT_U8);
                 case 16:
                     RETURN_DATA(AV_SAMPLE_FMT_S16);
+                case 24:
+                    w->is_24bit_packed = 1;
+                    RETURN_DATA(AV_SAMPLE_FMT_S32);
                 case 32:
                     RETURN_DATA(AV_SAMPLE_FMT_S32);
                 case 64:
@@ -529,6 +564,9 @@ int open_WASAPI_device(MusicHandle* handle, const wchar_t* name, bool allow_chan
                 RETURN_DATA(AV_SAMPLE_FMT_U8);
             case 16:
                 RETURN_DATA(AV_SAMPLE_FMT_S16);
+            case 24:
+                w->is_24bit_packed = 1;
+                RETURN_DATA(AV_SAMPLE_FMT_S32);
             case 32:
                 RETURN_DATA(AV_SAMPLE_FMT_S32);
             case 64:
@@ -555,38 +593,65 @@ int open_WASAPI_device(MusicHandle* handle, const wchar_t* name, bool allow_chan
         }
     }
     handle->target_format_pbytes = av_get_bytes_per_sample(handle->target_format);
-    handle->wasapi->eve = CreateEventA(nullptr, FALSE, FALSE, nullptr);
-    if (!handle->wasapi->eve) {
+    if (w->is_24bit_packed) {
+        size_t buf_size = (size_t)w->frame_count * (size_t)handle->sdl_spec.channels * (size_t)handle->target_format_pbytes;
+        w->pack_buf = (uint8_t*)malloc(buf_size);
+        if (!w->pack_buf) {
+            av_log(NULL, AV_LOG_FATAL, "Failed to allocate 24-bit packed scratch buffer (%zu bytes).\n", buf_size);
+            re = FFMPEG_CORE_ERR_OOM;
+            goto end;
+        }
+        w->pack_buf_size = buf_size;
+    }
+    av_log(NULL, AV_LOG_VERBOSE, "WASAPI opened (%s): %lu Hz, %u ch, %u-bit%s, buffer %u frames.\n",
+        handle->is_exclusive ? "exclusive" : "shared",
+        (unsigned long)target_fmt->nSamplesPerSec,
+        (unsigned int)target_fmt->nChannels,
+        (unsigned int)target_fmt->wBitsPerSample,
+        w->is_24bit_packed ? " packed" : "",
+        w->frame_count);
+    w->eve = CreateEventA(nullptr, FALSE, FALSE, nullptr);
+    if (!w->eve) {
         re = FFMPEG_CORE_ERR_FAILED_CREATE_EVENT;
         goto end;
     }
-    if (!SUCCEEDED(hr = handle->wasapi->client->SetEventHandle(handle->wasapi->eve))) {
+    if (!SUCCEEDED(hr = w->client->SetEventHandle(w->eve))) {
         GET_WIN_ERROR(errmsg, hr);
-        av_log(NULL, AV_LOG_FATAL, "Failed to set event handle to audio client: %s (%lu).\n", errmsg.c_str(), hr);
+        av_log(NULL, AV_LOG_FATAL, "Failed to set event handle to audio client: %s (0x%08lx).\n", errmsg.c_str(), (unsigned long)hr);
         re = FFMPEG_CORE_ERR_WASAPI_FAILED_OPEN_DEVICE;
         goto end;
     }
     {
         uint8_t* init_data = nullptr;
-        if (SUCCEEDED(handle->wasapi->render->GetBuffer(handle->wasapi->frame_count, &init_data)) && init_data) {
-            memset(init_data, 0, (size_t)handle->wasapi->frame_count * handle->target_format_pbytes * handle->sdl_spec.channels);
-            handle->wasapi->render->ReleaseBuffer(handle->wasapi->frame_count, AUDCLNT_BUFFERFLAGS_SILENT);
+        if (SUCCEEDED(w->render->GetBuffer(w->frame_count, &init_data)) && init_data) {
+            size_t wasapi_bps = w->is_24bit_packed ? 3 : (size_t)handle->target_format_pbytes;
+            int silence_byte = (handle->target_format == AV_SAMPLE_FMT_U8) ? 0x80 : 0;
+            memset(init_data, silence_byte, (size_t)w->frame_count * wasapi_bps * (size_t)handle->sdl_spec.channels);
+            w->render->ReleaseBuffer(w->frame_count, AUDCLNT_BUFFERFLAGS_SILENT);
         }
     }
-    handle->wasapi->thread = CreateThread(nullptr, 0, wasapi_loop, handle, 0, nullptr);
-    if (!handle->wasapi->thread) {
-        re = FFMPEG_CORE_ERR_FAILED_CREATE_THREAD;
+    {
+        DWORD mr = handle->mutex3 ? WaitForSingleObject(handle->mutex3, 3000) : WAIT_FAILED;
+        handle->wasapi = w;
+        w->thread = CreateThread(nullptr, 0, wasapi_loop, handle, 0, nullptr);
+        if (!w->thread) {
+            handle->wasapi = nullptr;
+            re = FFMPEG_CORE_ERR_FAILED_CREATE_THREAD;
+        } else {
+            SetThreadPriority(w->thread, THREAD_PRIORITY_TIME_CRITICAL);
+        }
+        if (mr == WAIT_OBJECT_0) ReleaseMutex(handle->mutex3);
+    }
+    if (re) {
         goto end;
     }
-    SetThreadPriority(handle->wasapi->thread, THREAD_PRIORITY_TIME_CRITICAL);
 end:
     comfree(device);
     if (target_fmt) {
         CoTaskMemFree(target_fmt);
     }
     if (re) {
-        free_WASAPIHandle(handle->wasapi);
-        handle->wasapi = nullptr;
+        free_WASAPIHandle(w);
     }
     return re;
 }
@@ -698,6 +763,7 @@ int check_format_supported(IAudioClient* client, int exclusive, WAVEFORMATEXTENS
     hr = client->IsFormatSupported(exclusive ? AUDCLNT_SHAREMODE_EXCLUSIVE : AUDCLNT_SHAREMODE_SHARED, (const WAVEFORMATEX*)&fmt, exclusive ? nullptr : result);
     if (hr == S_OK) {
         WAVEFORMATEXTENSIBLE* tmp = (WAVEFORMATEXTENSIBLE*)CoTaskMemAlloc(sizeof(WAVEFORMATEXTENSIBLE));
+        if (!tmp) return FFMPEG_CORE_ERR_OOM;
         memcpy(tmp, &fmt);
         *result = (WAVEFORMATEX*)tmp;
         return FFMPEG_CORE_ERR_OK;
@@ -707,7 +773,13 @@ int check_format_supported(IAudioClient* client, int exclusive, WAVEFORMATEXTENS
         return FFMPEG_CORE_ERR_OK;
     } else {
         GET_WIN_ERROR(errmsg, hr);
-        av_log(NULL, AV_LOG_FATAL, "Failed to check format is supported by device: %s (%lu).\n", errmsg.c_str(), hr);
+        if (hr == AUDCLNT_E_DEVICE_IN_USE) {
+            av_log(NULL, AV_LOG_FATAL, "Failed to check format: device is in use by another application (0x%08lx: %s).\n", (unsigned long)hr, errmsg.c_str());
+        } else if (hr == AUDCLNT_E_EXCLUSIVE_MODE_NOT_ALLOWED) {
+            av_log(NULL, AV_LOG_FATAL, "Failed to check format: exclusive mode is disabled in Windows sound settings (0x%08lx: %s).\n", (unsigned long)hr, errmsg.c_str());
+        } else {
+            av_log(NULL, AV_LOG_FATAL, "Failed to check format is supported by device: %s (0x%08lx).\n", errmsg.c_str(), (unsigned long)hr);
+        }
         return FFMPEG_CORE_ERR_WASAPI_FAILED_OPEN_DEVICE;
     }
 }
@@ -760,64 +832,74 @@ end:
 }
 
 #define DEAL_WASAPI_LOOP_ERROR(expr) if (!SUCCEEDED(expr)) { \
-w->have_err = 1; \
 w->err = hr; \
-if (hr == AUDCLNT_E_DEVICE_INVALIDATED) h->need_reinit_wasapi = 1; \
+if (hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_SERVICE_NOT_RUNNING) h->need_reinit_wasapi = 1; \
+InterlockedExchange(&w->have_err, 1); \
 goto end; \
 }
 
-DWORD WINAPI wasapi_loop2(LPVOID handle) {
-    MusicHandle* h = (MusicHandle*)handle;
-    WASAPIHandle* w = h->wasapi;
-    HRESULT hr;
-    uint32_t padding;
-    uint8_t* data = nullptr;
-    uint32_t count;
-    BOOL toDo = 0;
-    {
-        char buf[AV_TS_MAX_STRING_SIZE];
-        AVRational base = { 1, h->sdl_spec.freq };
-        av_ts_make_time_string(buf, w->frame_count, &base);
-        av_log(NULL, AV_LOG_VERBOSE, "WASAPI buffer length: %s\n", buf);
+static uint64_t get_wasapi_drain_threshold(const MusicHandle* handle, const WASAPIHandle* w) {
+    // 独占事件驱动模式为双缓冲，需经历 2 个缓冲周期才能确保最后音频帧完全播完；共享模式环形缓冲为 1 个周期
+    uint64_t needed = handle->is_exclusive ? ((uint64_t)w->frame_count * 2) : (uint64_t)w->frame_count;
+    if (needed > (uint64_t)(INT32_MAX / 2)) {
+        needed = (uint64_t)(INT32_MAX / 2);
     }
-    while (1) {
-        if (w->stoping) break;
-        if (w->have_err && w->err == AUDCLNT_E_DEVICE_INVALIDATED) break;
-        DEAL_WASAPI_LOOP_ERROR(hr = w->client->GetCurrentPadding(&padding));
-        w->last_padding = padding;
-        // 缓冲区还剩不到一半或者空余的缓冲区超过0.5s时补充缓冲区
-        if (padding < w->frame_count / 2 || (w->frame_count > h->sdl_spec.freq && padding < (w->frame_count - h->sdl_spec.freq / 2))) {
-            toDo = 1;
-        }
-        if (toDo) {
-            // 一次最多塞50ms数据
-            count = min(w->frame_count - padding, h->sdl_spec.freq / 20);
-            DEAL_WASAPI_LOOP_ERROR(hr = w->render->GetBuffer(count, &data));
-            SDL_callback((void*)handle, data, count * h->target_format_pbytes * h->sdl_spec.channels);
-            w->last_padding = w->frame_count;
-        } else {
-            Sleep(1);
-        }
-    end:
-        if (data) {
-            if (!SUCCEEDED(hr = w->render->ReleaseBuffer(count, 0))) {
-                w->have_err = 1;
-                w->err = hr;
-                if (hr == AUDCLNT_E_DEVICE_INVALIDATED) {
-                    h->need_reinit_wasapi = 1;
-                    return FFMPEG_CORE_ERR_OK;
-                }
-            }
-        }
-        data = nullptr;
-        toDo = 0;
+    return needed;
+}
+
+void wasapi_update_drain_state(MusicHandle* handle, uint32_t frames, int is_eof_silence) {
+    if (!handle || !handle->is_use_wasapi || !handle->wasapi) return;
+    WASAPIHandle* w = handle->wasapi;
+    if (!is_eof_silence) {
+        InterlockedExchange(&w->eof_silent_frames, 0);
+        return;
     }
-    return FFMPEG_CORE_ERR_OK;
+    uint64_t needed = get_wasapi_drain_threshold(handle, w);
+    LONG cur = InterlockedCompareExchange(&w->eof_silent_frames, 0, 0);
+    if (cur < (LONG)needed) {
+        LONG add = (frames > (uint32_t)(INT32_MAX / 4)) ? (LONG)(INT32_MAX / 4) : (LONG)frames;
+        InterlockedExchangeAdd(&w->eof_silent_frames, add);
+    }
+}
+
+int is_wasapi_drained(MusicHandle* handle) {
+    if (!handle || !handle->is_use_wasapi) return 1;
+    if (!handle->is_eof) return 0;
+    if (!handle->mutex3) {
+        WASAPIHandle* w = handle->wasapi;
+        if (!w || !w->client || InterlockedCompareExchange(&w->have_err, 0, 0) ||
+            !InterlockedCompareExchange(&w->is_playing, 0, 0) ||
+            InterlockedCompareExchange(&w->stoping, 0, 0) ||
+            w->frame_count == 0) {
+            return 1;
+        }
+        uint64_t needed = get_wasapi_drain_threshold(handle, w);
+        LONG silent = InterlockedCompareExchange(&w->eof_silent_frames, 0, 0);
+        return (silent >= 0 && (uint64_t)silent >= needed) ? 1 : 0;
+    }
+    DWORD mr = WaitForSingleObject(handle->mutex3, 10);
+    if (mr != WAIT_OBJECT_0) {
+        return 0;
+    }
+    int drained = 1;
+    WASAPIHandle* w = handle->wasapi;
+    if (w && w->client && !InterlockedCompareExchange(&w->have_err, 0, 0) &&
+        InterlockedCompareExchange(&w->is_playing, 0, 0) &&
+        !InterlockedCompareExchange(&w->stoping, 0, 0) &&
+        w->frame_count > 0) {
+        uint64_t needed = get_wasapi_drain_threshold(handle, w);
+        LONG silent = InterlockedCompareExchange(&w->eof_silent_frames, 0, 0);
+        drained = (silent >= 0 && (uint64_t)silent >= needed) ? 1 : 0;
+    }
+    ReleaseMutex(handle->mutex3);
+    return drained;
 }
 
 DWORD WINAPI wasapi_loop(LPVOID handle) {
     MusicHandle* h = (MusicHandle*)handle;
     WASAPIHandle* w = h->wasapi;
+    HRESULT co_hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    bool co_inited = SUCCEEDED(co_hr);
     DWORD task_index = 0;
     HANDLE avrt = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task_index);
     if (!avrt) {
@@ -831,10 +913,10 @@ DWORD WINAPI wasapi_loop(LPVOID handle) {
     }
     DWORD ret_code = FFMPEG_CORE_ERR_OK;
     while (1) {
-        if (w->stoping) break;
-        if (w->have_err && w->err == AUDCLNT_E_DEVICE_INVALIDATED) break;
+        if (InterlockedCompareExchange(&w->stoping, 0, 0)) break;
+        if (InterlockedCompareExchange(&w->have_err, 0, 0)) break;
         DWORD re = WaitForSingleObject(w->eve, 50);
-        if (w->stoping) break;
+        if (InterlockedCompareExchange(&w->stoping, 0, 0)) break;
         if (re == WAIT_TIMEOUT) {
             continue;
         } else if (re == WAIT_OBJECT_0) {
@@ -856,12 +938,34 @@ DWORD WINAPI wasapi_loop(LPVOID handle) {
                 continue;
             }
             hr = w->render->GetBuffer(count, &data);
-            if (hr == AUDCLNT_E_BUFFER_TOO_LARGE) {
+            if (hr == AUDCLNT_E_BUFFER_TOO_LARGE || hr == AUDCLNT_E_OUT_OF_ORDER) {
                 continue;
             }
             DEAL_WASAPI_LOOP_ERROR(hr);
-            if (w->is_playing) {
-                SDL_callback((void*)handle, data, (int)((size_t)count * h->target_format_pbytes * h->sdl_spec.channels));
+            if (!data) {
+                continue;
+            }
+            if (InterlockedCompareExchange(&w->is_playing, 0, 0)) {
+                if (w->is_24bit_packed) {
+                    size_t total_samples = (size_t)count * (size_t)h->sdl_spec.channels;
+                    size_t s32_bytes = total_samples * (size_t)h->target_format_pbytes;
+                    if (w->pack_buf && s32_bytes <= w->pack_buf_size) {
+                        SDL_callback((void*)handle, w->pack_buf, (int)s32_bytes);
+                        const int32_t* src = (const int32_t*)w->pack_buf;
+                        uint8_t* dst = data;
+                        for (size_t i = 0; i < total_samples; i++) {
+                            uint32_t s = (uint32_t)src[i];
+                            dst[0] = (uint8_t)((s >> 8) & 0xFF);
+                            dst[1] = (uint8_t)((s >> 16) & 0xFF);
+                            dst[2] = (uint8_t)((s >> 24) & 0xFF);
+                            dst += 3;
+                        }
+                    } else {
+                        flags = AUDCLNT_BUFFERFLAGS_SILENT;
+                    }
+                } else {
+                    SDL_callback((void*)handle, data, (int)((size_t)count * (size_t)h->target_format_pbytes * (size_t)h->sdl_spec.channels));
+                }
                 w->last_padding = w->frame_count;
             } else {
                 flags = AUDCLNT_BUFFERFLAGS_SILENT;
@@ -869,13 +973,18 @@ DWORD WINAPI wasapi_loop(LPVOID handle) {
 end:
             if (data) {
                 if (!SUCCEEDED(hr = w->render->ReleaseBuffer(count, flags))) {
-                    w->have_err = 1;
                     w->err = hr;
-                    if (hr == AUDCLNT_E_DEVICE_INVALIDATED) {
+                    if (hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_SERVICE_NOT_RUNNING) {
                         h->need_reinit_wasapi = 1;
-                        break;
                     }
+                    InterlockedExchange(&w->have_err, 1);
+                    break;
                 }
+            }
+            if (InterlockedCompareExchange(&w->have_err, 0, 0)) {
+                GET_WIN_ERROR(errmsg, w->err);
+                av_log(NULL, AV_LOG_WARNING, "WASAPI render loop error: %s (0x%08lx).\n", errmsg.c_str(), (unsigned long)w->err);
+                break;
             }
         } else {
             ret_code = FFMPEG_CORE_ERR_WAIT_MUTEX_FAILED;
@@ -885,6 +994,9 @@ end:
     if (avrt) {
         AvRevertMmThreadCharacteristics(avrt);
     }
+    if (co_inited) {
+        CoUninitialize();
+    }
     return ret_code;
 }
 
@@ -892,9 +1004,13 @@ void play_WASAPI_device(MusicHandle* handle, int play) {
     if (!handle || !handle->wasapi || !handle->wasapi->client) return;
     DWORD re = WaitForSingleObject(handle->mutex3, 3000);
     if (!handle->wasapi || !handle->wasapi->client) goto end;
-    handle->wasapi->is_playing = play ? 1 : 0;
-    if (handle->wasapi->is_playing) handle->wasapi->client->Start();
-    else handle->wasapi->client->Stop();
+    InterlockedExchange(&handle->wasapi->is_playing, play ? 1 : 0);
+    if (play) {
+        InterlockedExchange(&handle->wasapi->eof_silent_frames, 0);
+        handle->wasapi->client->Start();
+    } else {
+        handle->wasapi->client->Stop();
+    }
 end:
     if (re == WAIT_OBJECT_0) ReleaseMutex(handle->mutex3);
 }
@@ -910,24 +1026,46 @@ REFERENCE_TIME get_WASAPI_buffer_time(REFERENCE_TIME min_device_preiord, int min
 
 int reinit_wasapi_output(MusicHandle* handle) {
     if (!handle) return FFMPEG_CORE_ERR_NULLPTR;
-    std::wstring name = handle->wasapi && handle->wasapi->device_name ? std::wstring(handle->wasapi->device_name) : std::wstring();
+    if (handle->stoping) return FFMPEG_CORE_ERR_OK;
+    std::wstring name;
+    if (handle->mutex3) {
+        DWORD mr = WaitForSingleObject(handle->mutex3, 3000);
+        if (handle->wasapi && handle->wasapi->device_name) {
+            name = handle->wasapi->device_name;
+        }
+        if (mr == WAIT_OBJECT_0) ReleaseMutex(handle->mutex3);
+    } else if (handle->wasapi && handle->wasapi->device_name) {
+        name = handle->wasapi->device_name;
+    }
     int re = FFMPEG_CORE_ERR_OK;
     close_WASAPI_device(handle);
+    if (handle->mutex3) {
+        DWORD mr = WaitForSingleObject(handle->mutex3, 3000);
+        position_data_list_clear(&handle->position_data);
+        if (mr == WAIT_OBJECT_0) ReleaseMutex(handle->mutex3);
+    } else {
+        position_data_list_clear(&handle->position_data);
+    }
     // 确保设备变化时能变化
     // TODO: 实现监听设备变化以获取更好的性能
     if (handle->wasapi_initialized) {
         uninit_WASAPI();
         handle->wasapi_initialized = 0;
     }
-    if (handle->buffer) {
-        av_audio_fifo_free(handle->buffer);
-        handle->buffer = nullptr;
+    {
+        DWORD mr = handle->mutex ? WaitForSingleObject(handle->mutex, 3000) : WAIT_FAILED;
+        if (handle->buffer) {
+            av_audio_fifo_free(handle->buffer);
+            handle->buffer = nullptr;
+        }
+        if (handle->filters_buffer) {
+            av_audio_fifo_free(handle->filters_buffer);
+            handle->filters_buffer = nullptr;
+        }
+        handle->filters_buffer_offset = 0;
+        if (handle->swrac) swr_free(&handle->swrac);
+        if (mr == WAIT_OBJECT_0) ReleaseMutex(handle->mutex);
     }
-    if (handle->filters_buffer) {
-        av_audio_fifo_free(handle->filters_buffer);
-        handle->filters_buffer = nullptr;
-    }
-    if (handle->swrac) swr_free(&handle->swrac);
     if ((re = init_WASAPI())) {
         goto end;
     }
@@ -935,32 +1073,41 @@ int reinit_wasapi_output(MusicHandle* handle) {
     if ((re = open_WASAPI_device(handle, name.empty() ? nullptr : name.c_str(), true))) {
         goto end;
     }
+    {
+        DWORD mr = handle->mutex ? WaitForSingleObject(handle->mutex, 3000) : WAIT_FAILED;
 #if NEW_CHANNEL_LAYOUT
-    if ((re = swr_alloc_set_opts2(&handle->swrac, &handle->output_channel_layout, handle->target_format, handle->sdl_spec.freq, &handle->decoder->ch_layout, handle->decoder->sample_fmt, handle->decoder->sample_rate, 0, NULL))) {
-        goto end;
-    }
+        if ((re = swr_alloc_set_opts2(&handle->swrac, &handle->output_channel_layout, handle->target_format, handle->sdl_spec.freq, &handle->decoder->ch_layout, handle->decoder->sample_fmt, handle->decoder->sample_rate, 0, NULL))) {
+            if (mr == WAIT_OBJECT_0) ReleaseMutex(handle->mutex);
+            goto end;
+        }
 #else
-    handle->swrac = swr_alloc_set_opts(NULL, handle->output_channel_layout, handle->target_format, handle->sdl_spec.freq, handle->decoder->channel_layout, handle->decoder->sample_fmt, handle->decoder->sample_rate, 0, NULL);
+        handle->swrac = swr_alloc_set_opts(NULL, handle->output_channel_layout, handle->target_format, handle->sdl_spec.freq, handle->decoder->channel_layout, handle->decoder->sample_fmt, handle->decoder->sample_rate, 0, NULL);
 #endif
-    if (!handle->swrac) {
-        av_log(NULL, AV_LOG_FATAL, "Failed to allocate resample context.\n");
-        re = FFMPEG_CORE_ERR_OOM;
-        goto end;
-    }
-    set_mixing_opts(handle);
-    if ((re = swr_init(handle->swrac)) < 0) {
-        goto end;
-    }
-    if (!(handle->buffer = av_audio_fifo_alloc(handle->target_format, handle->sdl_spec.channels, 1))) {
-        av_log(NULL, AV_LOG_FATAL, "Failed to allocate buffer.\n");
-        re = FFMPEG_CORE_ERR_OOM;
-        goto end;
-    }
-    handle->filters_buffer = av_audio_fifo_alloc(handle->target_format, handle->sdl_spec.channels, 1);
-    if (!handle->filters_buffer) {
-        re = FFMPEG_CORE_ERR_OOM;
-        av_log(NULL, AV_LOG_FATAL, "Failed to allocate buffer for filters.\n");
-        goto end;
+        if (!handle->swrac) {
+            if (mr == WAIT_OBJECT_0) ReleaseMutex(handle->mutex);
+            av_log(NULL, AV_LOG_FATAL, "Failed to allocate resample context.\n");
+            re = FFMPEG_CORE_ERR_OOM;
+            goto end;
+        }
+        set_mixing_opts(handle);
+        if ((re = swr_init(handle->swrac)) < 0) {
+            if (mr == WAIT_OBJECT_0) ReleaseMutex(handle->mutex);
+            goto end;
+        }
+        if (!(handle->buffer = av_audio_fifo_alloc(handle->target_format, handle->sdl_spec.channels, 1))) {
+            if (mr == WAIT_OBJECT_0) ReleaseMutex(handle->mutex);
+            av_log(NULL, AV_LOG_FATAL, "Failed to allocate buffer.\n");
+            re = FFMPEG_CORE_ERR_OOM;
+            goto end;
+        }
+        handle->filters_buffer = av_audio_fifo_alloc(handle->target_format, handle->sdl_spec.channels, 1);
+        if (!handle->filters_buffer) {
+            if (mr == WAIT_OBJECT_0) ReleaseMutex(handle->mutex);
+            re = FFMPEG_CORE_ERR_OOM;
+            av_log(NULL, AV_LOG_FATAL, "Failed to allocate buffer for filters.\n");
+            goto end;
+        }
+        if (mr == WAIT_OBJECT_0) ReleaseMutex(handle->mutex);
     }
     return re;
 end:
@@ -969,14 +1116,19 @@ end:
         uninit_WASAPI();
         handle->wasapi_initialized = 0;
     }
-    if (handle->buffer) {
-        av_audio_fifo_free(handle->buffer);
-        handle->buffer = nullptr;
+    {
+        DWORD mr = handle->mutex ? WaitForSingleObject(handle->mutex, 3000) : WAIT_FAILED;
+        if (handle->buffer) {
+            av_audio_fifo_free(handle->buffer);
+            handle->buffer = nullptr;
+        }
+        if (handle->filters_buffer) {
+            av_audio_fifo_free(handle->filters_buffer);
+            handle->filters_buffer = nullptr;
+        }
+        handle->filters_buffer_offset = 0;
+        if (handle->swrac) swr_free(&handle->swrac);
+        if (mr == WAIT_OBJECT_0) ReleaseMutex(handle->mutex);
     }
-    if (handle->filters_buffer) {
-        av_audio_fifo_free(handle->filters_buffer);
-        handle->filters_buffer = nullptr;
-    }
-    if (handle->swrac) swr_free(&handle->swrac);
     return re;
 }
